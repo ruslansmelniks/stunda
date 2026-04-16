@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   eachDayOfInterval,
   endOfMonth,
@@ -13,6 +13,18 @@ import './App.css'
 import { exportReportCsv, exportReportPdf } from './export'
 import { loadAppData, saveAppData } from './storage'
 import { getSupabaseClient, supabaseEnabled } from './supabase'
+import {
+  clearActiveTimer,
+  createClientAccount,
+  createEngagementRecord,
+  createTimeEntryRecord,
+  createWorkItemRecord,
+  deleteTimeEntryRecord,
+  ensureSeedData,
+  ensureWorkspaceUser,
+  fetchRemoteData,
+  upsertActiveTimer,
+} from './supabaseData'
 import type {
   ActiveTimer,
   AppData,
@@ -32,7 +44,8 @@ const initialData = loadAppData()
 const defaultManualStart = '09:00'
 
 function createId(prefix: string) {
-  return `${prefix}-${crypto.randomUUID()}`
+  void prefix
+  return crypto.randomUUID()
 }
 
 function minutesToHours(minutes: number) {
@@ -128,6 +141,7 @@ function App() {
     to: format(new Date(), 'yyyy-MM-dd'),
     billable: 'all' as BillableFilter,
   })
+  const [isSyncing, setIsSyncing] = useState(false)
 
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 1000)
@@ -137,6 +151,62 @@ function App() {
   useEffect(() => {
     saveAppData(data)
   }, [data])
+
+  const loadCloudData = useCallback(async (displayName: string | null = localUserName) => {
+    if (!supabaseEnabled) {
+      return
+    }
+
+    setIsSyncing(true)
+
+    try {
+      await ensureWorkspaceUser(displayName)
+      await ensureSeedData()
+      const remoteData = await fetchRemoteData(data.lastExportedAt)
+      setData(remoteData)
+      setMessage(`Synced ${remoteData.timeEntries.length} entries from Supabase.`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to sync Supabase data.'
+      setMessage(message)
+    } finally {
+      setIsSyncing(false)
+    }
+  }, [data.lastExportedAt, localUserName])
+
+  useEffect(() => {
+    if (!supabaseEnabled) {
+      return
+    }
+
+    const supabase = getSupabaseClient()
+    if (!supabase) {
+      return
+    }
+
+    void supabase.auth.getSession().then(({ data: sessionData }) => {
+      const email = sessionData.session?.user.email ?? null
+      setAuthEmail(email)
+      if (sessionData.session?.user) {
+        void loadCloudData(sessionData.session.user.user_metadata.full_name ?? localUserName)
+      }
+    })
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      const email = session?.user.email ?? null
+      setAuthEmail(email)
+      if (session?.user) {
+        void loadCloudData(session.user.user_metadata.full_name ?? localUserName)
+      } else {
+        setMessage('Signed out. Local desktop data remains available.')
+      }
+    })
+
+    return () => {
+      subscription.unsubscribe()
+    }
+  }, [loadCloudData, localUserName])
 
   const entriesWithRelations = useMemo(() => {
     return data.timeEntries
@@ -262,7 +332,7 @@ function App() {
     setData((current) => updater(current))
   }
 
-  function addClient(event: FormEvent<HTMLFormElement>) {
+  async function addClient(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     if (!clientForm.name.trim()) {
@@ -279,17 +349,27 @@ function App() {
       defaultRate: clientForm.defaultRate ? Number(clientForm.defaultRate) : null,
     }
 
-    updateData((current) => ({
-      ...current,
-      clients: [...current.clients, nextClient],
-    }))
+    if (authEmail) {
+      try {
+        await createClientAccount(nextClient)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not save client to Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        clients: [...current.clients, nextClient],
+      }))
+    }
 
     setClientForm({ name: '', category: 'consultancy', defaultRate: '' })
     setEngagementForm((current) => ({ ...current, clientId: nextClient.id }))
     setMessage(`Added ${nextClient.name}.`)
   }
 
-  function addEngagement(event: FormEvent<HTMLFormElement>) {
+  async function addEngagement(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     if (!engagementForm.clientId || !engagementForm.name.trim()) {
@@ -305,10 +385,20 @@ function App() {
       defaultRate: engagementForm.defaultRate ? Number(engagementForm.defaultRate) : null,
     }
 
-    updateData((current) => ({
-      ...current,
-      engagements: [...current.engagements, nextEngagement],
-    }))
+    if (authEmail) {
+      try {
+        await createEngagementRecord(nextEngagement)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not save engagement to Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        engagements: [...current.engagements, nextEngagement],
+      }))
+    }
 
     setEngagementForm((current) => ({
       ...current,
@@ -320,7 +410,7 @@ function App() {
     setMessage(`Added ${nextEngagement.name}.`)
   }
 
-  function addWorkItem(event: FormEvent<HTMLFormElement>) {
+  async function addWorkItem(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     if (!workItemForm.engagementId || !workItemForm.name.trim()) {
@@ -337,10 +427,20 @@ function App() {
       defaultRate: workItemForm.defaultRate ? Number(workItemForm.defaultRate) : null,
     }
 
-    updateData((current) => ({
-      ...current,
-      workItems: [...current.workItems, nextWorkItem],
-    }))
+    if (authEmail) {
+      try {
+        await createWorkItemRecord(nextWorkItem)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not save work item to Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        workItems: [...current.workItems, nextWorkItem],
+      }))
+    }
 
     setWorkItemForm((current) => ({
       ...current,
@@ -357,7 +457,7 @@ function App() {
     setMessage(`Added ${nextWorkItem.name}.`)
   }
 
-  function addManualEntry(event: FormEvent<HTMLFormElement>) {
+  async function addManualEntry(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     const workItem = getWorkItemById(data.workItems, manualEntryForm.workItemId)
@@ -388,10 +488,20 @@ function App() {
       createdAt: new Date().toISOString(),
     }
 
-    updateData((current) => ({
-      ...current,
-      timeEntries: [nextEntry, ...current.timeEntries],
-    }))
+    if (authEmail) {
+      try {
+        await createTimeEntryRecord(nextEntry)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not save entry to Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        timeEntries: [nextEntry, ...current.timeEntries],
+      }))
+    }
 
     setManualEntryForm((current) => ({
       ...current,
@@ -402,7 +512,7 @@ function App() {
     setMessage('Manual entry added.')
   }
 
-  function startTimer(event: FormEvent<HTMLFormElement>) {
+  async function startTimer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     const workItem = getWorkItemById(data.workItems, timerDraft.workItemId)
@@ -422,32 +532,52 @@ function App() {
       billable: timerDraft.billable,
     }
 
-    updateData((current) => ({
-      ...current,
-      activeTimer: nextTimer,
-    }))
+    if (authEmail) {
+      try {
+        await upsertActiveTimer(nextTimer)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not start timer in Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        activeTimer: nextTimer,
+      }))
+    }
     setMessage(`Timer started for ${workItem.name}.`)
   }
 
-  function pauseTimer() {
+  async function pauseTimer() {
     if (!data.activeTimer || data.activeTimer.status === 'paused') {
       return
     }
 
-    updateData((current) => ({
-      ...current,
-      activeTimer: current.activeTimer
-        ? {
-            ...current.activeTimer,
-            pausedAt: new Date().toISOString(),
-            status: 'paused',
-          }
-        : null,
-    }))
+    const nextTimer = {
+      ...data.activeTimer,
+      pausedAt: new Date().toISOString(),
+      status: 'paused' as const,
+    }
+
+    if (authEmail) {
+      try {
+        await upsertActiveTimer(nextTimer)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not pause timer in Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        activeTimer: current.activeTimer ? nextTimer : null,
+      }))
+    }
     setMessage('Timer paused.')
   }
 
-  function resumeTimer() {
+  async function resumeTimer() {
     if (!data.activeTimer || data.activeTimer.status !== 'paused' || !data.activeTimer.pausedAt) {
       return
     }
@@ -455,21 +585,31 @@ function App() {
     const pausedAtMs = parseISO(data.activeTimer.pausedAt).getTime()
     const pausedDurationMs = Date.now() - pausedAtMs
 
-    updateData((current) => ({
-      ...current,
-      activeTimer: current.activeTimer
-        ? {
-            ...current.activeTimer,
-            pausedAt: null,
-            pausedDurationMs: current.activeTimer.pausedDurationMs + pausedDurationMs,
-            status: 'running',
-          }
-        : null,
-    }))
+    const nextTimer = {
+      ...data.activeTimer,
+      pausedAt: null,
+      pausedDurationMs: data.activeTimer.pausedDurationMs + pausedDurationMs,
+      status: 'running' as const,
+    }
+
+    if (authEmail) {
+      try {
+        await upsertActiveTimer(nextTimer)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not resume timer in Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        activeTimer: current.activeTimer ? nextTimer : null,
+      }))
+    }
     setMessage('Timer resumed.')
   }
 
-  function stopTimer() {
+  async function stopTimer() {
     if (!data.activeTimer) {
       return
     }
@@ -490,11 +630,22 @@ function App() {
       createdAt: endAt,
     }
 
-    updateData((current) => ({
-      ...current,
-      activeTimer: null,
-      timeEntries: [nextEntry, ...current.timeEntries],
-    }))
+    if (authEmail) {
+      try {
+        await createTimeEntryRecord(nextEntry)
+        await clearActiveTimer()
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not stop timer in Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        activeTimer: null,
+        timeEntries: [nextEntry, ...current.timeEntries],
+      }))
+    }
     setTimerDraft((current) => ({
       ...current,
       description: '',
@@ -503,19 +654,39 @@ function App() {
     setMessage(`Timer stopped and ${formatDuration(durationMinutes)} saved.`)
   }
 
-  function discardTimer() {
-    updateData((current) => ({
-      ...current,
-      activeTimer: null,
-    }))
+  async function discardTimer() {
+    if (authEmail) {
+      try {
+        await clearActiveTimer()
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not discard timer in Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        activeTimer: null,
+      }))
+    }
     setMessage('Active timer discarded.')
   }
 
-  function deleteEntry(entryId: string) {
-    updateData((current) => ({
-      ...current,
-      timeEntries: current.timeEntries.filter((entry) => entry.id !== entryId),
-    }))
+  async function deleteEntry(entryId: string) {
+    if (authEmail) {
+      try {
+        await deleteTimeEntryRecord(entryId)
+        await loadCloudData()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not delete entry from Supabase.')
+        return
+      }
+    } else {
+      updateData((current) => ({
+        ...current,
+        timeEntries: current.timeEntries.filter((entry) => entry.id !== entryId),
+      }))
+    }
     setMessage('Entry removed.')
   }
 
@@ -532,23 +703,24 @@ function App() {
     }
 
     if (mode === 'signup') {
-      const { error } = await supabase.auth.signUp(authDraft)
+      const { data: signUpData, error } = await supabase.auth.signUp(authDraft)
       if (error) {
         setMessage(error.message)
         return
       }
-      setAuthEmail(authDraft.email)
+      setAuthEmail(signUpData.user?.email ?? authDraft.email)
       setMessage('Account created. Check your email if confirmation is enabled.')
       return
     }
 
-    const { error } = await supabase.auth.signInWithPassword(authDraft)
+    const { data: signInData, error } = await supabase.auth.signInWithPassword(authDraft)
     if (error) {
       setMessage(error.message)
       return
     }
 
-    setAuthEmail(authDraft.email)
+    setAuthEmail(signInData.user.email ?? authDraft.email)
+    await loadCloudData(signInData.user.user_metadata.full_name ?? localUserName)
     setMessage('Signed in with email/password.')
   }
 
@@ -581,6 +753,7 @@ function App() {
     }
 
     setAuthEmail(null)
+    setData(loadAppData())
     setMessage('Signed out.')
   }
 
@@ -685,7 +858,13 @@ function App() {
         <section className="status-row">
           <div className="status-pill">{statusMessage}</div>
           <div className="status-pill">
-            {supabaseEnabled ? 'Supabase configured' : 'Local desktop mode active'}
+            {supabaseEnabled
+              ? authEmail
+                ? isSyncing
+                  ? 'Syncing with Supabase'
+                  : 'Supabase sync active'
+                : 'Supabase configured'
+              : 'Local desktop mode active'}
           </div>
           <div className="status-pill">
             {data.lastExportedAt
@@ -1426,8 +1605,8 @@ function App() {
                   <p>
                     {supabaseEnabled
                       ? authEmail
-                        ? `Signed in as ${authEmail}.`
-                        : 'Supabase is configured. Sign in to sync across devices later.'
+                        ? `Signed in as ${authEmail}. Your clients, work items, entries, and timer are synced to Supabase.`
+                        : 'Supabase is configured. Sign in to load and sync your cloud data.'
                       : 'Running locally. Add Supabase env keys to enable email/password and Google sign-in.'}
                   </p>
                 </div>
